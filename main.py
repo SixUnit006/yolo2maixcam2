@@ -6,6 +6,8 @@ from ultralytics import YOLO
 import os
 import shutil
 import tarfile
+import subprocess
+import time
 import docker
 from docker.types import DeviceRequest
 from docker import errors
@@ -60,6 +62,110 @@ TRAIN_IMAGE = "ultralytics/ultralytics:latest"
 PULSAR_IMAGE = "pulsar2:6.0"
 # ==============================================================
 
+
+def check_docker_running():
+    """检测 Docker daemon 是否在运行中"""
+    try:
+        result = subprocess.run(
+            ["docker", "info"],
+            capture_output=True,
+            timeout=5,
+            check=False
+        )
+        return result.returncode == 0
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return False
+
+
+def ensure_docker_running():
+    """确保 Docker 正在运行，否则在 Windows 上自动启动 Docker Desktop"""
+    if check_docker_running():
+        print("检测到 Docker 正在运行。")
+        return
+
+    print("Docker 未运行，正在启动 Docker Desktop...")
+
+    # 策略 1: 通过 Windows start 命令启动（利用开始菜单注册信息）
+    launched = False
+    try:
+        print("尝试通过 start 命令启动 Docker Desktop...")
+        subprocess.run(
+            ["start", "", "Docker Desktop"],
+            shell=True,
+            capture_output=True,
+            timeout=5
+        )
+        launched = True
+    except (subprocess.TimeoutExpired, Exception):
+        pass
+
+    # 策略 2: 搜索 Start Menu 中的 Docker Desktop.lnk 快捷方式
+    if not launched:
+        print("尝试通过 Start Menu 快捷方式启动 Docker Desktop...")
+        start_menu_paths = [
+            os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu", "Programs"),
+            os.path.join(os.environ.get("PROGRAMDATA", ""), "Microsoft", "Windows", "Start Menu", "Programs"),
+        ]
+        for base in start_menu_paths:
+            if not base or not os.path.exists(base):
+                continue
+            # 搜索所有子目录中的 Docker Desktop.lnk
+            for root, dirs, files in os.walk(base):
+                if "Docker Desktop.lnk" in files:
+                    lnk_path = os.path.join(root, "Docker Desktop.lnk")
+                    print(f"找到 Docker Desktop 快捷方式: {lnk_path}")
+                    # 用 os.startfile 打开 lnk 相当于双击执行
+                    os.startfile(lnk_path)
+                    launched = True
+                    break
+            if launched:
+                break
+
+    # 策略 3: 通过环境变量查找路径启动
+    if not launched:
+        print("尝试通过环境变量查找 Docker Desktop 可执行文件...")
+        search_paths = [
+            os.environ.get("ProgramW6432", ""),
+            os.environ.get("ProgramFiles", ""),
+            os.environ.get("LOCALAPPDATA", ""),
+        ]
+        for base in search_paths:
+            if not base:
+                continue
+            candidate = os.path.join(base, "Docker", "Docker Desktop.exe")
+            if os.path.exists(candidate):
+                print(f"找到 Docker Desktop: {candidate}")
+                subprocess.Popen([candidate], creationflags=subprocess.DETACHED_PROCESS)
+                launched = True
+                break
+
+    # 策略 4: 尝试通过 docker CLI 触发后台服务启动
+    if not launched:
+        print("尝试通过 docker 命令间接启动 Docker 服务...")
+        subprocess.Popen(
+            ["docker", "run", "--rm", "hello-world"],
+            shell=True,
+            creationflags=subprocess.DETACHED_PROCESS,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
+        launched = True
+
+    # 等待 Docker 启动（最多 90 秒）
+    print("等待 Docker 启动...", end="", flush=True)
+    for i in range(30):  # 30 * 3s = 90s
+        time.sleep(3)
+        if check_docker_running():
+            print(" 完成！")
+            return
+        print(".", end="", flush=True)
+
+    raise RuntimeError(
+        "Docker 未能成功启动，请手动启动 Docker Desktop 后重试。\n"
+        "可通过开始菜单搜索 'Docker Desktop' 并运行。"
+    )
+
+
 # 内部路径映射（容器内路径均为 Linux 风格）
 CONTAINER_WORK = "/workspace"
 CONTAINER_DATASET = f"{CONTAINER_WORK}/{DATASET_DIR}"
@@ -68,6 +174,9 @@ CONTAINER_ONNX_DIR = f"{CONTAINER_WORK}/{ONNX_DIR}"
 CONTAINER_CALIB_DIR = f"{CONTAINER_WORK}/{CALIB_DIR}"
 CONTAINER_PULSAR_OUT = f"{CONTAINER_WORK}/{PULSAR_OUT_DIR}"
 
+
+# 确保 Docker 已启动
+ensure_docker_running()
 
 # 初始化 Docker 客户端
 client = docker.from_env()
