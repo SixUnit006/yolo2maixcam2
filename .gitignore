@@ -2,6 +2,7 @@
 *
 # 但保留 main.py
 !main.py
+!docker/*
 # 保留目录结构，以便 Git 能进入子目录
-!*/.
+!*/
 !.gitignore

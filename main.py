@@ -2,18 +2,19 @@
 一 键 训 练 + 导 出 ONNX + 转 换 MaixCAM2 模 型
 修 改 下 方 配 置 变 量 后 直 接 运 行 本 脚 本 即 可。
 """
-from ultralytics import YOLO
+import re
 import os
+import posixpath
 import shutil
 import tarfile
 import subprocess
 import time
-import docker
-from docker.types import DeviceRequest
-from docker import errors
 import json
 import yaml
 import onnx
+import docker
+from docker.types import DeviceRequest
+from docker import errors
 
 # 支持的图片扩展名白名单
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif'}
@@ -21,18 +22,25 @@ IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif'}
 # Windows 工作目录（所有输入输出均在此目录下，请根据实际修改）
 WORK_DIR = r"."
 
-# 数据集在 WORK_DIR 下的子目录名（包含 data.yaml, images, labels）
-DATASET_DIR = "dataset"
-
 # 校准图片在 WORK_DIR 下的子目录名（只需图片，无需标注）
 CALIB_DIR = "calib"
 
+# 数据集在 WORK_DIR 下的子目录名（包含 data.yaml, images, labels）
+DATASET_DIR = r"A4_seg_dataset"
+
+# 模型输出文件名前缀
+MODEL_PREFIX = "black_rect"
+
+# 自动校准设置
+AUTO_CALIB = False           # True: 自动从训练集抽取图片作为校准集; False: 手动使用 CALIB_DIR 目录中的图片
+CALIB_COUNT = 128            # 自动抽取的校准图片数量（超出训练集总数时会自动复制全部）
+
 # 训练参数
-MODEL_NAME = "yolo26n.pt"          # 预训练权重
-EPOCHS = 1
-IMG_SIZE = "480,640"               # 高度,宽度 (注意：YOLO 先高后宽)
+MODEL_NAME = "yolo11n-seg.pt"       # 预训练权重（先查找本地 PRETRAINED_DIR，找不到则尝试联网下载）
+EPOCHS = 100
+IMG_SIZE = "480,640"                # 高度,宽度 (注意：YOLO 先高后宽)
 BATCH = 46
-DEVICE = 0                         # GPU 编号，如无 GPU 改为 "cpu"
+DEVICE = 0                          # GPU 编号，如无 GPU 改为 "cpu"
 
 # （类别信息自动从 data.yaml 读取）
 
@@ -41,26 +49,45 @@ TRAIN_OUT_DIR = "train_results"    # 训练结果保存到此目录（如 best.p
 ONNX_DIR = "onnx"                  # ONNX 文件存放目录
 PULSAR_OUT_DIR = "maix_model"      # 最终 .axmodel 和 .mud 的输出目录
 
-# Pulsar2 配置（输出节点名称，需与你的模型一致）
-OUTPUT_NODES = [
-    "/model.23/one2one_cv2.0/one2one_cv2.0.2/Conv_output_0",
-    "/model.23/one2one_cv2.1/one2one_cv2.1.2/Conv_output_0",
-    "/model.23/one2one_cv2.2/one2one_cv2.2.2/Conv_output_0",
-    "/model.23/one2one_cv3.0/one2one_cv3.0.2/Conv_output_0",
-    "/model.23/one2one_cv3.1/one2one_cv3.1.2/Conv_output_0",
-    "/model.23/one2one_cv3.2/one2one_cv3.2.2/Conv_output_0",
-]
+# 预训练权重存放目录（相对于 WORK_DIR，将 .pt 文件放在此目录下即可避免联网下载）
+PRETRAINED_DIR = "models"
+
 INPUT_NODES = [
     "images"
 ]
 
-# 模型输出文件名前缀
-MODEL_PREFIX = "steel_ball"
+# Pulsar2 配置（输出节点名称，需与你的模型一致）注意: output1 的输出节点为 [0, 1, 2, 3], 三维节点均为 [0, 2, 1], 四维节点一般为 [0, 2, 3, 1]
+OUTPUT_NODES = [
+    ["/model.23/Concat_1_output_0", [0, 2, 3, 1]],
+    ["/model.23/Concat_2_output_0", [0, 2, 3, 1]],
+    ["/model.23/Concat_3_output_0", [0, 2, 3, 1]],
+    ["/model.23/Concat_output_0", [0, 2, 1]],
+    ["output1", [0, 1, 2, 3]],
+]
 
 # Docker 镜像
 TRAIN_IMAGE = "ultralytics/ultralytics:latest"
-PULSAR_IMAGE = "pulsar2:6.0"
+PULSAR_IMAGE = "pulsar2:7.0"
+
+# 各模型版本对应的 ONNX 导出环境（根据 MODEL_BASENAME 自动选择）
+ONNX_ENV_MAP = {
+    "yolov8": {"image": "maixcam-yolov8-pt2onnx:latest", "opset": 17},
+    "yolo11": {"image": "maixcam-yolov8-pt2onnx:latest", "opset": 17}, # yolo11 导出环境与yolov8相兼容故使用相同docker环境
+    "yolo26": {"image": "maixcam-yolo26-pt2onnx:latest", "opset": 17},
+}
 # ==============================================================
+
+# 模型版本号：去掉 .pt 后缀后的主干名（如 "yolov8n"）
+MODEL_STEM = MODEL_NAME.rsplit(".", 1)[0]
+# 提取主干版本号（去掉末尾字母，如 "yolo26"、"yolov8" 等，用于 MUD 文件中的 model_type）
+match = re.match(r'^(yolov?\d+)', MODEL_STEM)
+if match is None:
+    raise ValueError(f"无法从模型名称 '{MODEL_NAME}' 中提取主干版本号（如 'yolo26'、'yolov8' 等）")
+MODEL_BASENAME = match.group(1)
+
+# 提取任务类型（-seg, -pose, -obb 等，无后缀则为 detector）
+task_type_match = re.search(r'-(seg|pose|obb)(?=\.pt)', MODEL_NAME)
+TASK_TYPE = task_type_match.group(1) if task_type_match else "detector"
 
 
 def check_docker_running():
@@ -166,20 +193,20 @@ def ensure_docker_running():
     )
 
 
+def posix_join(*args):
+    """将多个路径段拼接为 POSIX（Linux）风格路径，自动处理 Windows 反斜杠"""
+    normalized = [str(a).replace("\\", "/") for a in args]
+    return posixpath.join(*normalized)
+
+
 # 内部路径映射（容器内路径均为 Linux 风格）
 CONTAINER_WORK = "/workspace"
-CONTAINER_DATASET = f"{CONTAINER_WORK}/{DATASET_DIR}"
-CONTAINER_TRAIN_OUT = f"{CONTAINER_WORK}/{TRAIN_OUT_DIR}"
-CONTAINER_ONNX_DIR = f"{CONTAINER_WORK}/{ONNX_DIR}"
-CONTAINER_CALIB_DIR = f"{CONTAINER_WORK}/{CALIB_DIR}"
-CONTAINER_PULSAR_OUT = f"{CONTAINER_WORK}/{PULSAR_OUT_DIR}"
+CONTAINER_DATASET = posix_join(CONTAINER_WORK, DATASET_DIR)
+CONTAINER_TRAIN_OUT = posix_join(CONTAINER_WORK, TRAIN_OUT_DIR)
+CONTAINER_ONNX_DIR = posix_join(CONTAINER_WORK, ONNX_DIR)
+CONTAINER_CALIB_DIR = posix_join(CONTAINER_WORK, CALIB_DIR)
+CONTAINER_PULSAR_OUT = posix_join(CONTAINER_WORK, PULSAR_OUT_DIR)
 
-
-# 确保 Docker 已启动
-ensure_docker_running()
-
-# 初始化 Docker 客户端
-client = docker.from_env()
 
 def run_cmd_in_container(container_name, cmd, workdir=None):
     """在指定容器中执行命令，并实时打印输出"""
@@ -210,9 +237,40 @@ def run_cmd_in_container(container_name, cmd, workdir=None):
     if inspect["ExitCode"] != 0:
         raise RuntimeError(f"Command failed with exit code {inspect['ExitCode']}")
 
+
 def ensure_dir(path):
     if not os.path.exists(path):
         os.makedirs(path)
+
+
+def patch_data_yaml_path():
+    """将 data.yaml 中的 path 字段设置为容器内绝对路径（CONTAINER_DATASET），
+    使 Ultralytics 在容器内能正确找到图片目录。"""
+    yaml_path = os.path.join(WORK_DIR, DATASET_DIR, "data.yaml")
+    if not os.path.exists(yaml_path):
+        raise FileNotFoundError(f"数据集配置文件不存在: {yaml_path}")
+    with open(yaml_path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+    original_path = data.get("path")
+    data["path"] = CONTAINER_DATASET
+    with open(yaml_path, "w", encoding="utf-8") as f:
+        yaml.dump(data, f, default_flow_style=False, allow_unicode=True)
+    print(f"✅ data.yaml path 已修正: {original_path} → {CONTAINER_DATASET}")
+    return original_path
+
+
+def restore_data_yaml_path(original_path):
+    """恢复 data.yaml 中原始的 path 值。"""
+    if original_path is None:
+        return
+    yaml_path = os.path.join(WORK_DIR, DATASET_DIR, "data.yaml")
+    with open(yaml_path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+    data["path"] = original_path
+    with open(yaml_path, "w", encoding="utf-8") as f:
+        yaml.dump(data, f, default_flow_style=False, allow_unicode=True)
+    print(f"✅ data.yaml path 已恢复: {original_path}")
+
 
 def create_calib_tar():
     """将校准图片文件夹打包为 calib.tar（放在 WORK_DIR 下）"""
@@ -228,6 +286,53 @@ def create_calib_tar():
                 tar.add(full, arcname=fname)
     print(f"校准包已生成: {tar_path}")
 
+
+def auto_generate_calib():
+    """自动从训练集中随机抽取图片作为校准集。
+    
+    - 清空 calib/ 目录中的旧图片
+    - 从 DATASET_DIR/images/train 中随机抽取 CALIB_COUNT 张
+    - 如果 CALIB_COUNT 超出训练集总数，复制全部并打印警告
+    """
+    calib_path = os.path.join(WORK_DIR, CALIB_DIR)
+    train_img_path = os.path.join(WORK_DIR, DATASET_DIR, "images", "train")
+
+    # 清空 calib/ 目录下的旧图片文件（保留非图片文件如 calib.tar）
+    ensure_dir(calib_path)
+    for fname in os.listdir(calib_path):
+        full = os.path.join(calib_path, fname)
+        if os.path.isfile(full) and os.path.splitext(fname)[1].lower() in IMAGE_EXTENSIONS:
+            os.remove(full)
+            print(f"  删除旧校准图片: {fname}")
+
+    # 扫描训练集图片
+    if not os.path.exists(train_img_path):
+        raise FileNotFoundError(f"训练集图片目录不存在: {train_img_path}")
+    all_images = [
+        f for f in os.listdir(train_img_path)
+        if os.path.splitext(f)[1].lower() in IMAGE_EXTENSIONS
+    ]
+    total = len(all_images)
+    if total == 0:
+        raise FileNotFoundError(f"训练集图片目录 {train_img_path} 中没有图片！")
+
+    # 判断抽取数量是否超出
+    if CALIB_COUNT > total:
+        print(f"⚠️ CALIB_COUNT ({CALIB_COUNT}) 超过训练集图片总数 ({total})，将复制全部 {total} 张图片")
+        selected = all_images
+    else:
+        import random
+        selected = random.sample(all_images, CALIB_COUNT)
+
+    # 复制图片到 calib/ 目录
+    for fname in selected:
+        src = os.path.join(train_img_path, fname)
+        dst = os.path.join(calib_path, fname)
+        shutil.copy2(src, dst)
+    print(f"✅ 已从训练集抽取 {len(selected)} 张图片到 {CALIB_DIR}/ 目录")
+    return len(selected)
+
+
 def load_dataset_config():
     """从 data.yaml 中读取类别数量与类别名称列表。"""
     yaml_path = os.path.join(WORK_DIR, DATASET_DIR, "data.yaml")
@@ -242,6 +347,7 @@ def load_dataset_config():
         names = [names[i] for i in sorted(names.keys())]
     return nc, names
 
+
 def get_calibration_count():
     """获取校准图片数量（优先从 calib.tar 中统计，否则扫描目录）"""
     calib_path = os.path.join(WORK_DIR, CALIB_DIR)
@@ -250,11 +356,14 @@ def get_calibration_count():
     img_exts = IMAGE_EXTENSIONS
 
     if os.path.exists(tar_path):
-        # 从 tar 包中统计图片数量
+        # 从 tar 包中统计图片数量（仅统计图片扩展名的文件）
         with tarfile.open(tar_path, "r") as tar:
-            count = sum(1 for m in tar.getmembers() if m.isfile())
+            count = sum(
+                1 for m in tar.getmembers()
+                if m.isfile() and os.path.splitext(m.name)[1].lower() in img_exts
+            )
         print(f"从 calib.tar 中检测到 {count} 张校准图片")
-        return count
+        return max(count, 1)
     elif os.path.exists(calib_path):
         # 从目录中统计图片文件数量
         count = 0
@@ -262,9 +371,10 @@ def get_calibration_count():
             if os.path.splitext(fname)[1].lower() in img_exts:
                 count += 1
         print(f"从 {CALIB_DIR}/ 目录中检测到 {count} 张校准图片")
-        return max(count, 1)  # 至少为 1
+        return max(count, 1)
     else:
         raise FileNotFoundError(f"校准图片目录 {calib_path} 不存在！")
+
 
 def generate_pulsar_config(npu_mode):
     """生成 Pulsar2 配置文件（JSON 字符串）"""
@@ -277,8 +387,8 @@ def generate_pulsar_config(npu_mode):
                 "tensor_name": "images",
                 "calibration_dataset": f"{CONTAINER_CALIB_DIR}/calib.tar",
                 "calibration_size": calib_size,
-                "calibration_mean": [0,0,0],
-                "calibration_std": [255,255,255]
+                "calibration_mean": [0, 0, 0],
+                "calibration_std": [255, 255, 255]
             }],
             "calibration_method": "MinMax",
             "precision_analysis": True
@@ -293,8 +403,7 @@ def generate_pulsar_config(npu_mode):
             "csc_mode": "NoCSC"
         }],
         "output_processors": [
-            {"tensor_name": name, "dst_perm": [0,2,3,1]}
-            for name in OUTPUT_NODES
+            {"tensor_name": n[0], "dst_perm": n[1]} for n in OUTPUT_NODES
         ],
         "compiler": {
             "check": 3,
@@ -304,16 +413,26 @@ def generate_pulsar_config(npu_mode):
     }
     return json.dumps(config, indent=2)
 
+
 def main():
+    # 确保 Docker 已启动（放在 main 内部，避免 import 时自动执行）
+    ensure_docker_running()
+
+    # 初始化 Docker 客户端
+    global client
+    client = docker.from_env()
+
     # 准备本地目录
+    model_out_subdir = f"{MODEL_PREFIX}_{MODEL_STEM}"
     ensure_dir(os.path.join(WORK_DIR, TRAIN_OUT_DIR))
     ensure_dir(os.path.join(WORK_DIR, ONNX_DIR))
-    ensure_dir(os.path.join(WORK_DIR, PULSAR_OUT_DIR, f"{MODEL_PREFIX}_yolo26n"))
+    ensure_dir(os.path.join(WORK_DIR, PULSAR_OUT_DIR, model_out_subdir))
 
     # 第一步：训练模型
-    print("="*60)
+    print("=" * 60)
     print("1/4  开始训练 YOLO 模型")
-    print("="*60)
+    print("=" * 60)
+
     # 清理可能残留的同名容器
     try:
         old = client.containers.get("train_yolo")
@@ -336,9 +455,33 @@ def main():
         tty=True,
     )
     try:
+        # 优先使用本地预训练权重（PRETRAINED_DIR），不存在则尝试联网下载并缓存
+        local_model_path = posix_join(CONTAINER_WORK, PRETRAINED_DIR, MODEL_NAME)
+        # 宿主机上的真实路径（用于 os.path.exists 检测）
+        host_model_path = os.path.join(WORK_DIR, PRETRAINED_DIR, MODEL_NAME)
+
+        if os.path.exists(host_model_path):
+            print(f"✅ 使用本地预训练权重: {local_model_path}")
+        else:
+            print(f"⚠️ 本地未找到 {host_model_path}，正在下载并缓存到该位置...")
+            # 在容器内在线下载模型，然后复制到 PRETRAINED_DIR 中缓存
+            download_cmd = (
+                f'python -c "'
+                f'from ultralytics import YOLO; '
+                f'model = YOLO(\'{MODEL_NAME}\'); '
+                f'import shutil; '
+                f'import os; '
+                f'os.makedirs(os.path.dirname(\'{local_model_path}\'), exist_ok=True); '
+                f'shutil.copy(model.ckpt_path or \'{MODEL_NAME}\', \'{local_model_path}\')'
+                f'"'
+            )
+            run_cmd_in_container("train_yolo", download_cmd)
+            print(f"✅ 已下载并缓存到: {local_model_path}")
+
+        # 使用本地路径进行训练
         train_cmd = (
             f"yolo train data={CONTAINER_DATASET}/data.yaml "
-            f"model={MODEL_NAME} epochs={EPOCHS} imgsz={IMG_SIZE} "
+            f"model={local_model_path} epochs={EPOCHS} imgsz={IMG_SIZE} "
             f"batch={BATCH} device={DEVICE} "
             f"project={CONTAINER_TRAIN_OUT} name=exp exist_ok=True"
         )
@@ -353,64 +496,113 @@ def main():
         raise FileNotFoundError(f"未找到训练结果: {best_pt_path}")
 
     # 第二步：导出 ONNX
-    print("\n" + "="*60)
-    print("2/4  导出 ONNX 模型")
-    print("="*60)
+    print("\n" + "=" * 60)
+    print("2/4  导出 ONNX 模型（Docker 容器内）")
+    print("=" * 60)
+
+    # 根据模型版本选择对应的 ONNX 导出环境
+    onnx_env = ONNX_ENV_MAP.get(MODEL_BASENAME)
+    if onnx_env is None:
+        raise ValueError(
+            f"未找到 {MODEL_BASENAME} 对应的 ONNX 导出环境配置。\n"
+            f"请在 ONNX_ENV_MAP 中添加该版本的配置项。"
+        )
+    onnx_image = onnx_env["image"]
+    onnx_opset = onnx_env["opset"]
+    print(f"使用 ONNX 导出镜像: {onnx_image}  (opset={onnx_opset})")
 
     # 解析图片尺寸（IMG_SIZE 格式为 "高度,宽度"）
     input_height, input_width = map(int, IMG_SIZE.split(","))
 
-    # 加载训练好的模型并导出 ONNX
-    best_pt = os.path.join(WORK_DIR, TRAIN_OUT_DIR, "exp", "weights", "best.pt")
-    model = YOLO(best_pt)
-    exported_path = model.export(
-        format="onnx",
-        imgsz=[input_height, input_width],
-        dynamic=False,
-        simplify=True,
-        opset=17,
-    )
+    # 清理可能残留的同名容器
+    try:
+        old = client.containers.get("onnx_export")
+        old.remove(force=True)
+    except errors.NotFound:
+        pass
 
-    # 将 ONNX 文件复制到指定输出目录
+    # 启动 ONNX 导出容器
+    onnx_container = client.containers.run(
+        onnx_image,
+        command="tail -f /dev/null",  # 保持运行
+        name="onnx_export",
+        detach=True,
+        auto_remove=False,
+        volumes={
+            os.path.abspath(WORK_DIR): {"bind": CONTAINER_WORK, "mode": "rw"}
+        },
+        stdin_open=True,
+        tty=True,
+    )
+    try:
+        # 在容器内执行 YOLO ONNX 导出
+        export_cmd = (
+            f"python -c \"from ultralytics import YOLO; "
+            f"model = YOLO('{posix_join(CONTAINER_WORK, TRAIN_OUT_DIR)}/exp/weights/best.pt'); "
+            f"model.export(format='onnx', imgsz=[{input_height}, {input_width}], "
+            f"dynamic=False, simplify=True, opset={onnx_opset}"
+            f")\""
+        )
+        run_cmd_in_container("onnx_export", export_cmd)
+    finally:
+        onnx_container.stop()
+        onnx_container.remove()
+
+    # 容器内导出位置与 best.pt 同目录（/workspace/train_results/exp/weights/best.onnx）
+    # 通过 volume 映射，本地也可直接访问
+    source_onnx = os.path.join(WORK_DIR, TRAIN_OUT_DIR, "exp", "weights", "best.onnx")
     target_onnx = os.path.join(WORK_DIR, ONNX_DIR, "best.onnx")
-    shutil.copy(exported_path, target_onnx)
+    if not os.path.exists(source_onnx):
+        raise FileNotFoundError(
+            f"ONNX 导出失败，未找到: {source_onnx}\n"
+            "请检查 Docker 容器内导出过程是否有报错。"
+        )
+    shutil.copy(source_onnx, target_onnx)
 
     onnx_path = target_onnx
     if not os.path.exists(onnx_path):
-        raise FileNotFoundError(f"ONNX 导出失败，未找到: {onnx_path}")
+        raise FileNotFoundError(f"ONNX 文件复制失败，未找到: {onnx_path}")
 
     # 第三步：裁剪模型
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("3/4  裁剪 ONNX 模型")
-    print("="*60)
+    print("=" * 60)
     extracted_onnx = os.path.join(WORK_DIR, ONNX_DIR, "best_extracted.onnx")
     # 使用 onnx 库裁剪模型，去掉后处理节点
-    input_names = []
-    for s in INPUT_NODES:
-        input_names.append(s.strip())
-    output_names = []
-    for s in OUTPUT_NODES:
-        output_names.append(s.strip())
+    input_names = [s.strip() for s in INPUT_NODES]
+    output_names = [n[0].strip() for n in OUTPUT_NODES]
     onnx.utils.extract_model(onnx_path, extracted_onnx, input_names, output_names)
 
     # 第四步：准备校准包并启动 Pulsar2 转换
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("4/4  量化编译为 axmodel")
-    print("="*60)
-    
+    print("=" * 60)
+
     calib_path = os.path.join(WORK_DIR, CALIB_DIR)
     calib_tar_path = os.path.join(calib_path, "calib.tar")
-    if not os.path.exists(calib_tar_path):
-        if not os.path.exists(calib_path) or len(os.listdir(calib_path)) == 0:
-            raise FileNotFoundError(
-                f"校准图片目录 {calib_path} 不存在或为空！\n"
-                f"请在 {CALIB_DIR}/ 目录中放入至少一张校准图片（jpg/png/bmp）"
-            )
+
+    # 根据 AUTO_CALIB 设置决定校准图片来源
+    if AUTO_CALIB:
+        # 自动模式：清空旧的校准图片并从训练集随机抽取
+        print("--- 自动生成校准图片 ---")
+        auto_generate_calib()
+        # 删除旧 calib.tar（如果有），确保用最新的图片打包
+        if os.path.exists(calib_tar_path):
+            os.remove(calib_tar_path)
+            print(f"  已删除旧校准包: calib.tar")
         create_calib_tar()
     else:
-        print(f"检测到已有校准包: {calib_tar_path}")
+        # 手动模式：直接使用 calib/ 目录中已有的图片
+        if not os.path.exists(calib_tar_path):
+            if not os.path.exists(calib_path) or len(os.listdir(calib_path)) == 0:
+                raise FileNotFoundError(
+                    f"校准图片目录 {calib_path} 不存在或为空！\n"
+                    f"请在 {CALIB_DIR}/ 目录中放入至少一张校准图片（jpg/png/bmp）"
+                )
+            create_calib_tar()
+        else:
+            print(f"检测到已有校准包: {calib_tar_path}")
 
-    
     # 生成 NPU 和 VNPU 配置文件
     config_npu = generate_pulsar_config("NPU2")
     config_vnpu = generate_pulsar_config("NPU1")
@@ -435,7 +627,6 @@ def main():
             os.path.abspath(WORK_DIR): {"bind": CONTAINER_WORK, "mode": "rw"}
         },
         privileged=True,
-        shm_size="2G",
         stdin_open=True,
         tty=True,
     )
@@ -452,7 +643,10 @@ def main():
         run_cmd_in_container("pulsar_convert", npu_cmd)
 
         # 复制结果
-        npu_axmodel = os.path.join(WORK_DIR, PULSAR_OUT_DIR, f"{MODEL_PREFIX}_yolo26n", f"{MODEL_PREFIX}_npu.axmodel")
+        npu_axmodel = os.path.join(
+            WORK_DIR, PULSAR_OUT_DIR, model_out_subdir,
+            f"{MODEL_PREFIX}_{MODEL_STEM}_npu.axmodel"
+        )
         src_npu = os.path.join(WORK_DIR, PULSAR_OUT_DIR, "npu_tem", "compiled.axmodel")
         if not os.path.exists(src_npu):
             raise FileNotFoundError("NPU 编译失败，compiled.axmodel 未生成")
@@ -468,7 +662,10 @@ def main():
         )
         run_cmd_in_container("pulsar_convert", vnpu_cmd)
 
-        vnpu_axmodel = os.path.join(WORK_DIR, PULSAR_OUT_DIR, f"{MODEL_PREFIX}_yolo26n", f"{MODEL_PREFIX}_vnpu.axmodel")
+        vnpu_axmodel = os.path.join(
+            WORK_DIR, PULSAR_OUT_DIR, model_out_subdir,
+            f"{MODEL_PREFIX}_{MODEL_STEM}_vnpu.axmodel"
+        )
         src_vnpu = os.path.join(WORK_DIR, PULSAR_OUT_DIR, "vnpu_tem", "compiled.axmodel")
         if not os.path.exists(src_vnpu):
             raise FileNotFoundError("VNPU 编译失败，compiled.axmodel 未生成")
@@ -482,34 +679,39 @@ def main():
     _, class_names = load_dataset_config()
     mud_content = f"""[basic]
 type = axmodel
-model_npu = {MODEL_PREFIX}_npu.axmodel
-model_vnpu = {MODEL_PREFIX}_vnpu.axmodel
+model_npu = {MODEL_PREFIX}_{MODEL_STEM}_npu.axmodel
+model_vnpu = {MODEL_PREFIX}_{MODEL_STEM}_vnpu.axmodel
 
 [extra]
-model_type = yolo26
-type = detector
+model_type = {MODEL_BASENAME}
+type = {TASK_TYPE}
 input_type = rgb
 labels = {",".join(class_names)}
 
 input_cache = true
 output_cache = true
-input_cache_flush = false
+input_cache_flush = true
 output_cache_inval = true
 
 mean = 0,0,0
 scale = 0.00392156862745098,0.00392156862745098,0.00392156862745098
 """
-    mud_path = os.path.join(WORK_DIR, PULSAR_OUT_DIR, f"{MODEL_PREFIX}_yolo26n", f"{MODEL_PREFIX}.mud")
+    mud_path = os.path.join(
+        WORK_DIR, PULSAR_OUT_DIR, model_out_subdir,
+        f"{MODEL_PREFIX}_{MODEL_STEM}.mud"
+    )
     with open(mud_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(mud_content)
 
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("✅ 全部完成！")
-    print(f"模型文件位于: {os.path.join(WORK_DIR, PULSAR_OUT_DIR, f'{MODEL_PREFIX}_yolo26n')}")
+    final_dir = os.path.join(WORK_DIR, PULSAR_OUT_DIR, model_out_subdir)
+    print(f"模型文件位于: {final_dir}")
     print("包含以下文件：")
-    for f in os.listdir(os.path.join(WORK_DIR, PULSAR_OUT_DIR, f"{MODEL_PREFIX}_yolo26n")):
+    for f in sorted(os.listdir(final_dir)):
         print(f"  - {f}")
-    print("="*60)
+    print("=" * 60)
+
 
 if __name__ == "__main__":
     main()

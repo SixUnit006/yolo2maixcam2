@@ -1,0 +1,6 @@
+models/
+scripts/
+*.pyc
+__pycache__/
+.git/
+*.md
