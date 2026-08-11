@@ -15,42 +15,31 @@ import onnx
 import docker
 from docker.types import DeviceRequest
 from docker import errors
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # 支持的图片扩展名白名单
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif'}
 # ========================  配 置 区  ==========================
-# Windows 工作目录（所有输入输出均在此目录下，请根据实际修改）
-WORK_DIR = r"."
-
-# 校准图片在 WORK_DIR 下的子目录名（只需图片，无需标注）
-CALIB_DIR = "calib"
 
 # 数据集在 WORK_DIR 下的子目录名（包含 data.yaml, images, labels）
-DATASET_DIR = r"A4_seg_dataset"
+DATASET_DIR = r"stell_ball_dataset"
 
 # 模型输出文件名前缀
-MODEL_PREFIX = "black_rect"
+MODEL_PREFIX = "stell_ball"
 
 # 自动校准设置
-AUTO_CALIB = False           # True: 自动从训练集抽取图片作为校准集; False: 手动使用 CALIB_DIR 目录中的图片
+AUTO_CALIB = True           # True: 自动从训练集抽取图片作为校准集; False: 手动使用 CALIB_DIR 目录中的图片
 CALIB_COUNT = 128            # 自动抽取的校准图片数量（超出训练集总数时会自动复制全部）
 
 # 训练参数
-MODEL_NAME = "yolo11n-seg.pt"       # 预训练权重（先查找本地 PRETRAINED_DIR，找不到则尝试联网下载）
-EPOCHS = 100
-IMG_SIZE = "480,640"                # 高度,宽度 (注意：YOLO 先高后宽)
-BATCH = 46
-DEVICE = 0                          # GPU 编号，如无 GPU 改为 "cpu"
+MODEL_NAME = "yolo26n.pt"       # 预训练权重（先查找本地 PRETRAINED_DIR，找不到则尝试联网下载）
+EPOCHS = 1000
+IMG_SIZE = "480,640"            # 高度,宽度 (注意：YOLO 先高后宽)
+BATCH = 16                      # s:23 n:46
+DEVICE = 0                      # GPU 编号，如无 GPU 改为 "cpu"
+DEGREES = 180                   # 旋转增强角度（度数）：0=不旋转，45=±45°，180=任意角度旋转，用于扩充训练集
 
 # （类别信息自动从 data.yaml 读取）
-
-# 输出子目录名称
-TRAIN_OUT_DIR = "train_results"    # 训练结果保存到此目录（如 best.pt）
-ONNX_DIR = "onnx"                  # ONNX 文件存放目录
-PULSAR_OUT_DIR = "maix_model"      # 最终 .axmodel 和 .mud 的输出目录
-
-# 预训练权重存放目录（相对于 WORK_DIR，将 .pt 文件放在此目录下即可避免联网下载）
-PRETRAINED_DIR = "models"
 
 INPUT_NODES = [
     "images"
@@ -58,11 +47,12 @@ INPUT_NODES = [
 
 # Pulsar2 配置（输出节点名称，需与你的模型一致）注意: output1 的输出节点为 [0, 1, 2, 3], 三维节点均为 [0, 2, 1], 四维节点一般为 [0, 2, 3, 1]
 OUTPUT_NODES = [
-    ["/model.23/Concat_1_output_0", [0, 2, 3, 1]],
-    ["/model.23/Concat_2_output_0", [0, 2, 3, 1]],
-    ["/model.23/Concat_3_output_0", [0, 2, 3, 1]],
-    ["/model.23/Concat_output_0", [0, 2, 1]],
-    ["output1", [0, 1, 2, 3]],
+    ["/model.23/one2one_cv2.0/one2one_cv2.0.2/Conv_output_0", [0, 2, 3, 1]],
+    ["/model.23/one2one_cv2.1/one2one_cv2.1.2/Conv_output_0", [0, 2, 3, 1]],
+    ["/model.23/one2one_cv2.2/one2one_cv2.2.2/Conv_output_0", [0, 2, 3, 1]],
+    ["/model.23/one2one_cv3.0/one2one_cv3.0.2/Conv_output_0", [0, 2, 3, 1]],
+    ["/model.23/one2one_cv3.1/one2one_cv3.1.2/Conv_output_0", [0, 2, 3, 1]],
+    ["/model.23/one2one_cv3.2/one2one_cv3.2.2/Conv_output_0", [0, 2, 3, 1]]
 ]
 
 # Docker 镜像
@@ -75,7 +65,25 @@ ONNX_ENV_MAP = {
     "yolo11": {"image": "maixcam-yolov8-pt2onnx:latest", "opset": 17}, # yolo11 导出环境与yolov8相兼容故使用相同docker环境
     "yolo26": {"image": "maixcam-yolo26-pt2onnx:latest", "opset": 17},
 }
-# ==============================================================
+
+# ========================  导入导出目录配置区  ====================
+
+# Windows 工作目录（所有输入输出均在此目录下，请根据实际修改）
+WORK_DIR = r"."
+
+# 校准图片在 WORK_DIR 下的子目录名（只需图片，无需标注）
+CALIB_DIR = "calib"
+
+# 预训练权重存放目录（相对于 WORK_DIR，将 .pt 文件放在此目录下即可避免联网下载）
+PRETRAINED_DIR = "models"
+
+# 输出子目录名称
+TRAIN_OUT_DIR = "train_results"    # 训练结果保存到此目录（如 best.pt）
+ONNX_DIR = "onnx"                  # ONNX 文件存放目录
+PULSAR_OUT_DIR = "maix_model"      # 最终 .axmodel 和 .mud 的输出目录
+
+# =================================================================
+
 
 # 模型版本号：去掉 .pt 后缀后的主干名（如 "yolov8n"）
 MODEL_STEM = MODEL_NAME.rsplit(".", 1)[0]
@@ -424,6 +432,13 @@ def main():
 
     # 准备本地目录
     model_out_subdir = f"{MODEL_PREFIX}_{MODEL_STEM}"
+
+    # 清理上次训练结果（避免残留图表干扰模型效果判断）
+    train_out_path = os.path.join(WORK_DIR, TRAIN_OUT_DIR)
+    if os.path.exists(train_out_path):
+        subprocess.run(["rd", "/s", "/q", train_out_path], shell=True, capture_output=True)
+        print(f"🧹 已清理旧的训练结果: {TRAIN_OUT_DIR}/")
+
     ensure_dir(os.path.join(WORK_DIR, TRAIN_OUT_DIR))
     ensure_dir(os.path.join(WORK_DIR, ONNX_DIR))
     ensure_dir(os.path.join(WORK_DIR, PULSAR_OUT_DIR, model_out_subdir))
@@ -483,9 +498,15 @@ def main():
             f"yolo train data={CONTAINER_DATASET}/data.yaml "
             f"model={local_model_path} epochs={EPOCHS} imgsz={IMG_SIZE} "
             f"batch={BATCH} device={DEVICE} "
+            f"degrees={DEGREES} "
             f"project={CONTAINER_TRAIN_OUT} name=exp exist_ok=True"
         )
-        run_cmd_in_container("train_yolo", train_cmd)
+        # 修补 data.yaml，将 path 设置为容器内正确路径，防止 YOLO 找不到图片
+        orig_path = patch_data_yaml_path()
+        try:
+            run_cmd_in_container("train_yolo", train_cmd)
+        finally:
+            restore_data_yaml_path(orig_path)
     finally:
         train_container.stop()
         train_container.remove()
@@ -611,69 +632,88 @@ def main():
     with open(os.path.join(WORK_DIR, "config_vnpu.json"), "w") as f:
         f.write(config_vnpu)
 
-    # 启动 Pulsar2 容器，后台运行，然后依次编译两种模型
-    # 清理可能残留的同名容器
-    try:
-        old = client.containers.get("pulsar_convert")
-        old.remove(force=True)
-    except errors.NotFound:
-        pass
-    pulsar_container = client.containers.run(
-        PULSAR_IMAGE,
-        name="pulsar_convert",
-        detach=True,
-        auto_remove=False,  # 稍后手动删除
-        volumes={
-            os.path.abspath(WORK_DIR): {"bind": CONTAINER_WORK, "mode": "rw"}
-        },
-        privileged=True,
-        stdin_open=True,
-        tty=True,
-    )
+    # 同时启动两个 Pulsar2 容器（NPU + VNPU 并行编译）
+    def _cleanup_container(name):
+        try:
+            old = client.containers.get(name)
+            old.remove(force=True)
+        except errors.NotFound:
+            pass
 
-    try:
-        # 编译 NPU
-        print("\n--- 编译 NPU 模型 ---")
-        npu_cmd = (
+    def _start_pulsar_container(name):
+        """启动一个 Pulsar2 容器并返回容器对象"""
+        _cleanup_container(name)
+        return client.containers.run(
+            PULSAR_IMAGE,
+            name=name,
+            detach=True,
+            auto_remove=False,
+            volumes={
+                os.path.abspath(WORK_DIR): {"bind": CONTAINER_WORK, "mode": "rw"}
+            },
+            privileged=True,
+            stdin_open=True,
+            tty=True,
+        )
+
+    def _compile_in_container(container_name, output_subdir, config_filename, mode_label):
+        """在指定容器中执行 pulsar2 build，返回 (src_axmodel_path, target_axmodel_path)"""
+        cmd = (
             f"pulsar2 build --target_hardware AX620E "
             f"--input {CONTAINER_ONNX_DIR}/best_extracted.onnx "
-            f"--output_dir {CONTAINER_PULSAR_OUT}/npu_tem "
-            f"--config {CONTAINER_WORK}/config_npu.json"
+            f"--output_dir {CONTAINER_PULSAR_OUT}/{output_subdir} "
+            f"--config {CONTAINER_WORK}/{config_filename}"
         )
-        run_cmd_in_container("pulsar_convert", npu_cmd)
+        run_cmd_in_container(container_name, cmd)
 
-        # 复制结果
-        npu_axmodel = os.path.join(
+        src_path = os.path.join(WORK_DIR, PULSAR_OUT_DIR, output_subdir, "compiled.axmodel")
+        suffix = "npu" if mode_label.upper() == "NPU" else "vnpu"
+        tgt_path = os.path.join(
             WORK_DIR, PULSAR_OUT_DIR, model_out_subdir,
-            f"{MODEL_PREFIX}_{MODEL_STEM}_npu.axmodel"
+            f"{MODEL_PREFIX}_{MODEL_STEM}_{suffix}.axmodel"
         )
-        src_npu = os.path.join(WORK_DIR, PULSAR_OUT_DIR, "npu_tem", "compiled.axmodel")
-        if not os.path.exists(src_npu):
-            raise FileNotFoundError("NPU 编译失败，compiled.axmodel 未生成")
-        shutil.copy(src_npu, npu_axmodel)
+        if not os.path.exists(src_path):
+            raise FileNotFoundError(f"{mode_label} 编译失败，compiled.axmodel 未生成: {src_path}")
+        shutil.copy(src_path, tgt_path)
+        print(f"✅ {mode_label} 编译完成，已复制到: {tgt_path}")
+        return tgt_path
 
-        # 编译 VNPU
-        print("\n--- 编译 VNPU 模型 ---")
-        vnpu_cmd = (
-            f"pulsar2 build --target_hardware AX620E "
-            f"--input {CONTAINER_ONNX_DIR}/best_extracted.onnx "
-            f"--output_dir {CONTAINER_PULSAR_OUT}/vnpu_tem "
-            f"--config {CONTAINER_WORK}/config_vnpu.json"
-        )
-        run_cmd_in_container("pulsar_convert", vnpu_cmd)
+    # 启动 NPU 和 VNPU 两个容器
+    print("\n--- 并行启动 NPU / VNPU 编译容器 ---")
+    npu_container = _start_pulsar_container("pulsar_npu")
+    vnpu_container = _start_pulsar_container("pulsar_vnpu")
 
-        vnpu_axmodel = os.path.join(
-            WORK_DIR, PULSAR_OUT_DIR, model_out_subdir,
-            f"{MODEL_PREFIX}_{MODEL_STEM}_vnpu.axmodel"
-        )
-        src_vnpu = os.path.join(WORK_DIR, PULSAR_OUT_DIR, "vnpu_tem", "compiled.axmodel")
-        if not os.path.exists(src_vnpu):
-            raise FileNotFoundError("VNPU 编译失败，compiled.axmodel 未生成")
-        shutil.copy(src_vnpu, vnpu_axmodel)
+    containers = {"pulsar_npu": npu_container, "pulsar_vnpu": vnpu_container}
+    results = {}
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            future_npu = executor.submit(
+                _compile_in_container, "pulsar_npu", "npu_tem", "config_npu.json", "NPU"
+            )
+            future_vnpu = executor.submit(
+                _compile_in_container, "pulsar_vnpu", "vnpu_tem", "config_vnpu.json", "VNPU"
+            )
+
+            future_label_map = {future_npu: "NPU", future_vnpu: "VNPU"}
+            for future in as_completed(future_label_map):
+                label = future_label_map[future]
+                try:
+                    result_path = future.result()
+                    results[label] = result_path
+                except Exception as e:
+                    print(f"❌ {label} 编译失败: {e}")
+                    raise  # 重新抛出异常，finally 中会清理容器
 
     finally:
-        pulsar_container.stop()
-        pulsar_container.remove()
+        # 无论成功还是失败，都清理两个容器
+        for name, container in containers.items():
+            try:
+                container.stop()
+                container.remove()
+                print(f"  已清理容器: {name}")
+            except Exception as e:
+                print(f"  ⚠️ 清理容器 {name} 时出错: {e}")
 
     # 生成 MUD 文件
     _, class_names = load_dataset_config()
@@ -713,5 +753,25 @@ scale = 0.00392156862745098,0.00392156862745098,0.00392156862745098
     print("=" * 60)
 
 
+def format_elapsed(seconds):
+    """根据时长自动选择单位：<5分钟用秒，5分钟~3小时用分+秒，>=3小时用小时+分+秒"""
+    if seconds < 300:  # < 5 分钟
+        return f"{seconds:.2f} 秒"
+    elif seconds < 10800:  # 5 分钟 ~ 3 小时
+        minutes = int(seconds // 60)
+        secs = seconds % 60
+        return f"{minutes} 分 {secs:.2f} 秒"
+    else:  # >= 3 小时
+        hours = int(seconds // 3600)
+        minutes = int((seconds % 3600) // 60)
+        secs = seconds % 60
+        return f"{hours} 小时 {minutes} 分 {secs:.2f} 秒"
+
+
 if __name__ == "__main__":
-    main()
+    start_time = time.time()
+    try:
+        main()
+    finally:
+        elapsed = time.time() - start_time
+        print(f"\n⏱️ 总执行耗时: {format_elapsed(elapsed)}")
