@@ -22,10 +22,10 @@ IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif'}
 # ========================  配 置 区  ==========================
 
 # 数据集在 WORK_DIR 下的子目录名（包含 data.yaml, images, labels）
-DATASET_DIR = r"stell_ball_dataset"
+DATASET_DIR = r"dataset"
 
 # 模型输出文件名前缀
-MODEL_PREFIX = "stell_ball"
+MODEL_PREFIX = "drone"
 
 # 自动校准设置
 AUTO_CALIB = True           # True: 自动从训练集抽取图片作为校准集; False: 手动使用 CALIB_DIR 目录中的图片
@@ -768,10 +768,62 @@ def format_elapsed(seconds):
         return f"{hours} 小时 {minutes} 分 {secs:.2f} 秒"
 
 
+def notify_popup(title, message, is_success=True):
+    """弹出 Windows 原生消息框并播放提示音，提醒用户训练已结束。
+
+    - 使用 ctypes 调用系统 MessageBox，无需安装第三方库
+    - 成功时播放系统提示音，失败时播放错误音
+    - 非 Windows 环境或弹出失败时静默跳过，不影响主流程
+    """
+    try:
+        import ctypes
+        import winsound
+
+        if is_success:
+            winsound.MessageBeep()  # 默认提示音
+            # MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST
+            flags = 0x00000000 | 0x00000040 | 0x00010000 | 0x00040000
+        else:
+            winsound.MessageBeep(winsound.MB_ICONERROR)  # 错误提示音
+            # MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST
+            flags = 0x00000000 | 0x00000010 | 0x00010000 | 0x00040000
+
+        # MessageBoxW 会阻塞直到用户点击确定
+        ctypes.windll.user32.MessageBoxW(None, message, title, flags)
+    except Exception as e:
+        # 非 Windows 环境或弹窗失败时，仅打印日志不中断流程
+        print(f"  ⚠️ 弹窗提示失败（已忽略）: {e}")
+
+
 if __name__ == "__main__":
     start_time = time.time()
     try:
         main()
-    finally:
         elapsed = time.time() - start_time
         print(f"\n⏱️ 总执行耗时: {format_elapsed(elapsed)}")
+
+        # 成功弹窗
+        model_out_subdir = f"{MODEL_PREFIX}_{MODEL_STEM}"
+        output_dir = os.path.join(WORK_DIR, PULSAR_OUT_DIR, model_out_subdir)
+        msg = (
+            "🎉 训练已完成！\n\n"
+            f"✅ 已成功生成 MaixCAM2 模型\n"
+            f"📁 模型文件目录：\n   {output_dir}\n\n"
+            f"⏱️ 总耗时：{format_elapsed(elapsed)}\n\n"
+            "点击“确定”关闭窗口。"
+        )
+        notify_popup("🎉 训练完成", msg, is_success=True)
+    except Exception as e:
+        elapsed = time.time() - start_time
+        print(f"\n⏱️ 总执行耗时: {format_elapsed(elapsed)}")
+        print(f"❌ 训练/转换失败: {e}")
+
+        # 失败弹窗
+        msg = (
+            "❌ 训练 / 转换失败！\n\n"
+            f"错误信息：\n{e}\n\n"
+            "请查看终端完整日志排查原因。\n"
+            "点击“确定”关闭窗口。"
+        )
+        notify_popup("❌ 训练失败", msg, is_success=False)
+        raise

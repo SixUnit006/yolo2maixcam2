@@ -1,8 +1,13 @@
-# 忽略所有文件（但不包括以 . 开头的隐藏文件）
+# ===== 白名单式 .gitignore =====
+# 1. 先忽略所有文件和目录（注意：* 也会匹配点开头的隐藏文件）
 *
-# 但保留 main.py
-!main.py
-!docker/*
-# 保留目录结构，以便 Git 能进入子目录
+# 2. 放行所有目录，让 Git 能进入子目录遍历
 !*/
+# 3. 白名单：只上传以下文件
 !.gitignore
+!README.md
+!requirements.txt
+!LICENSE
+!/main.py
+# docker 目录整棵保留（含子目录）
+!docker/**
