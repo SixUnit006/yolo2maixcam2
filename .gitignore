@@ -3,11 +3,32 @@
 *
 # 2. 放行所有目录，让 Git 能进入子目录遍历
 !*/
-# 3. 白名单：只上传以下文件
+# 3. 白名单：只上传以下内容
 !.gitignore
 !README.md
 !requirements.txt
 !LICENSE
 !/main.py
+!/gui.py
+!/run_gui.bat
 # docker 目录整棵保留（含子目录）
 !docker/**
+# 核心流水线、数据集/标注逻辑与 PySide6 图形界面源码
+!core/**
+!gui/**
+
+# ===== 强制排除缓存与系统临时文件（放在最后，防止被上方 !core/** / !gui/** 放行）=====
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
+dist/
+.DS_Store
+Thumbs.db
+desktop.ini

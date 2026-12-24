@@ -1,0 +1,5 @@
+onnx>=1.22,<2
+docker>=7.0,<8
+PyYAML>=6.0,<7
+PySide6>=6.6,<7
+Pillow>=10.0
